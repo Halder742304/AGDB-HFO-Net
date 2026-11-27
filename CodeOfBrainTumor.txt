@@ -1,0 +1,336 @@
+# --------------------- Required Paths ---------------------
+train_folder = r"D:\DeepLearning Models\ImageClassificationData\Brain Tumour Classification\BrainTumorData\BrainTumorData\Train"
+test_folder  = r"D:\DeepLearning Models\ImageClassificationData\Brain Tumour Classification\BrainTumorData\BrainTumorData\Test"
+import os
+import shutil
+import cv2
+from torchvision.datasets import ImageFolder
+from torchvision import transforms
+from torch.utils.data import DataLoader
+!pip install -q torch torchvision torchaudio
+!pip install optuna umap-learn xgboost skl2onnx onnx onnxruntime
+
+#work_dir = "/kaggle/working/BrainTumorData"
+
+
+# Now use train/test from working dir
+#train_folder = os.path.join(work_dir, "Train")
+#test_folder  = os.path.join(work_dir, "Test")
+
+
+
+# STEP 2
+!pip install -q torch torchvision torchaudio
+
+from torchvision.datasets import ImageFolder
+dataset = ImageFolder(train_folder)
+print("Classes:", dataset.classes)
+print("Number of images:", len(dataset))
+
+
+# STEP 4
+!pip install -q torch torchvision torchaudio
+
+dataset = ImageFolder(test_folder)
+print("Classes:", dataset.classes)
+print("Number of images:", len(dataset))
+# --------------------- Required Libraries ---------------------
+import os, shutil, time, warnings, joblib
+warnings.filterwarnings("ignore")
+import torch, torch.nn as nn
+import torchvision.transforms as transforms
+from torchvision.datasets import ImageFolder
+from torchvision import models
+import numpy as np
+import pandas as pd
+from sklearn.decomposition import PCA
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import label_binarize
+from sklearn.metrics import classification_report, confusion_matrix, roc_curve, auc, accuracy_score, f1_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.neural_network import MLPClassifier
+from sklearn.svm import SVC
+import matplotlib.pyplot as plt
+import seaborn as sns
+from PIL import Image
+from skl2onnx import convert_sklearn
+from skl2onnx.common.data_types import FloatTensorType
+
+# --------------------- Config ---------------------
+PCA_COMPONENTS = 200
+EPOCHS         = 5
+BASE_SEED      = 42
+PRINT_CURVES   = True
+
+# --------------------- Utilities ---------------------
+def clean_data_folder(folder):
+    for root, dirs, files in os.walk(folder):
+        for name in dirs:
+            full_path = os.path.join(root, name)
+            if name == ".ipynb_checkpoints" or not os.listdir(full_path):
+                print(f"Removing: {full_path}")
+                shutil.rmtree(full_path)
+
+def geometric_mean_probs(probs_list, eps=1e-9):
+    log_probs = [np.log(np.clip(p, eps, 1.0)) for p in probs_list]
+    return np.exp(np.mean(log_probs, axis=0))
+
+def plot_confmat_and_classreport(y_true, y_pred, class_names, title="Evaluation Dashboard"):
+    """Side-by-side Confusion Matrix + Colorful Classification Report."""
+    cm = confusion_matrix(y_true, y_pred)
+    report_dict = classification_report(y_true, y_pred, target_names=class_names, output_dict=True)
+    df_report = pd.DataFrame(report_dict).transpose().round(4)
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+
+    # Confusion Matrix
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues",
+                xticklabels=class_names, yticklabels=class_names,
+                ax=axes[0], cbar=False, linewidths=0.5, linecolor="gray")
+    axes[0].set_xlabel("Predicted"); axes[0].set_ylabel("True")
+    axes[0].set_title("Confusion Matrix", fontsize=14, weight="bold")
+
+    # Classification Report
+    sns.heatmap(df_report.iloc[:-1, :-1], annot=True, cmap="coolwarm", cbar=False,
+                linewidths=0.5, linecolor="gray", ax=axes[1])
+    axes[1].set_title("Classification Report", fontsize=14, weight="bold")
+    axes[1].set_yticklabels(df_report.index[:-1], rotation=0)
+    axes[1].set_xticklabels(df_report.columns[:-1], rotation=45)
+
+    plt.suptitle(title, fontsize=16, weight="bold")
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    plt.show()
+
+    return df_report, cm
+
+def compute_auc(y_true, y_score, class_names, title=None, do_plot=True):
+    n_classes = len(class_names)
+    y_true_bin = label_binarize(y_true, classes=list(range(n_classes)))
+
+    fpr, tpr, roc_auc = {}, {}, {}
+    for i in range(n_classes):
+        fpr[i], tpr[i], _ = roc_curve(y_true_bin[:, i], y_score[:, i])
+        roc_auc[i] = auc(fpr[i], tpr[i])
+
+    fpr["micro"], tpr["micro"], _ = roc_curve(y_true_bin.ravel(), y_score.ravel())
+    roc_auc["micro"] = auc(fpr["micro"], tpr["micro"])
+
+    all_fpr = np.unique(np.concatenate([fpr[i] for i in range(n_classes)]))
+    mean_tpr = np.zeros_like(all_fpr)
+    for i in range(n_classes):
+        mean_tpr += np.interp(all_fpr, fpr[i], tpr[i])
+    mean_tpr /= n_classes
+    fpr["macro"], tpr["macro"] = all_fpr, mean_tpr
+    roc_auc["macro"] = auc(fpr["macro"], tpr["macro"])
+
+    if do_plot:
+        plt.figure(figsize=(8,6))
+        plt.plot(fpr["micro"], tpr["micro"], linestyle='--', label=f"micro (AUC={roc_auc['micro']:.3f})")
+        plt.plot(fpr["macro"], tpr["macro"], linestyle='--', label=f"macro (AUC={roc_auc['macro']:.3f})")
+        for i in range(n_classes):
+            plt.plot(fpr[i], tpr[i], label=f"{class_names[i]} (AUC={roc_auc[i]:.3f})")
+        plt.plot([0,1],[0,1],'k--')
+        plt.xlabel("False Positive Rate"); plt.ylabel("True Positive Rate")
+        plt.title(title or "ROC Curve"); plt.legend(loc="lower right"); plt.tight_layout(); plt.show()
+
+    return roc_auc
+
+# --------------------- CBAM Modules ---------------------
+class ChannelAttention(nn.Module):
+    def __init__(self, in_planes, reduction=16):
+        super().__init__()
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.max_pool = nn.AdaptiveMaxPool2d(1)
+        self.fc = nn.Sequential(
+            nn.Conv2d(in_planes, in_planes // reduction, 1),
+            nn.ReLU(),
+            nn.Conv2d(in_planes // reduction, in_planes, 1)
+        )
+        self.sigmoid = nn.Sigmoid()
+    def forward(self, x):
+        return self.sigmoid(self.fc(self.avg_pool(x)) + self.fc(self.max_pool(x)))
+
+class SpatialAttention(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(2, 1, kernel_size=7, padding=3)
+        self.sigmoid = nn.Sigmoid()
+    def forward(self, x):
+        avg_out = torch.mean(x, dim=1, keepdim=True)
+        max_out,_ = torch.max(x, dim=1, keepdim=True)
+        return self.sigmoid(self.conv(torch.cat([avg_out, max_out], dim=1)))
+
+class CBAM(nn.Module):
+    def __init__(self, in_planes, reduction=16):
+        super().__init__()
+        self.ca = ChannelAttention(in_planes, reduction)
+        self.sa = SpatialAttention()
+    def forward(self, x):
+        return x * self.ca(x) * self.sa(x)
+
+# --------------------- Feature Extractors ---------------------
+class EfficientNetCBAM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = models.efficientnet_b7(weights='IMAGENET1K_V1')
+        self.features = self.backbone.features
+        self.cbam = CBAM(2560)
+    def forward(self, x):
+        x = self.cbam(self.features(x))
+        return torch.flatten(nn.AdaptiveAvgPool2d(1)(x), 1)
+
+class ShuffleNetCBAM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = models.shufflenet_v2_x2_0(pretrained=True)
+        self.cbam = CBAM(2048)
+        self.features = nn.Sequential(
+            self.backbone.conv1, self.backbone.maxpool,
+            self.backbone.stage2, self.backbone.stage3,
+            self.backbone.stage4, self.backbone.conv5
+        )
+    def forward(self, x):
+        x = self.cbam(self.features(x))
+        return torch.flatten(nn.functional.adaptive_avg_pool2d(x,1),1)
+
+# --------------------- TTA Transforms ---------------------
+def get_tta_transforms(image_size):
+    return [
+        transforms.Compose([transforms.Resize(image_size), transforms.ToTensor()]),
+        transforms.Compose([transforms.Resize(image_size), transforms.RandomHorizontalFlip(p=1.0), transforms.ToTensor()]),
+        transforms.Compose([transforms.Resize(image_size), transforms.RandomVerticalFlip(p=1.0), transforms.ToTensor()]),
+        transforms.Compose([transforms.Resize(image_size), transforms.RandomRotation(15), transforms.ToTensor()])
+    ]
+
+# --------------------- Training helpers ---------------------
+def make_base_models(random_state):
+    return {
+        "lr":  LogisticRegression(max_iter=1000, random_state=random_state),
+        "mlp": MLPClassifier(hidden_layer_sizes=(128,64), max_iter=300, random_state=random_state),
+        "rf":  RandomForestClassifier(n_estimators=200, max_depth=10, random_state=random_state),
+        "svm": SVC(kernel='rbf', probability=True, random_state=random_state),
+    }
+
+def fit_and_predict_prob(models_dict, X_tr, y_tr, X_val):
+    fitted, probs_list = {}, []
+    for name, model in models_dict.items():
+        model.fit(X_tr, y_tr)
+        fitted[name] = model
+        probs_list.append(model.predict_proba(X_val))
+    return fitted, probs_list
+
+# --------------------- Main Pipeline ---------------------
+def run_pipeline(train_dir, test_dir=None):
+    start_time = time.time()
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    tta_eff = get_tta_transforms((456,456))
+    tta_shf = get_tta_transforms((224,224))
+
+    train_ds = ImageFolder(train_dir)
+    X_train_paths = [p for p,_ in train_ds.samples]
+    y_train = np.array([lbl for _,lbl in train_ds.samples])
+    class_names = train_ds.classes
+    n_classes = len(class_names)
+
+    eff_model, shf_model = EfficientNetCBAM().to(device).eval(), ShuffleNetCBAM().to(device).eval()
+
+    def extract_features(paths):
+        feats=[]
+        for path in paths:
+            img = Image.open(path).convert('RGB')
+            eff_feats, shf_feats = [], []
+            for te, ts in zip(tta_eff, tta_shf):
+                ie, is_ = te(img).unsqueeze(0).to(device), ts(img).unsqueeze(0).to(device)
+                with torch.no_grad():
+                    f_e, f_s = eff_model(ie).cpu().numpy()[0], shf_model(is_).cpu().numpy()[0]
+                eff_feats.append(f_e); shf_feats.append(f_s)
+            feats.append(np.concatenate([np.mean(eff_feats,axis=0), np.mean(shf_feats,axis=0)]))
+        return np.array(feats)
+
+    print("Extracting training features...")
+    X_train_feats = extract_features(X_train_paths)
+
+    if test_dir:
+        test_ds = ImageFolder(test_dir)
+        X_test_paths = [p for p,_ in test_ds.samples]
+        y_test = np.array([lbl for _,lbl in test_ds.samples])
+        print("Extracting test features...")
+        X_test_feats = extract_features(X_test_paths)
+    else:
+        X_test_feats, y_test = None, None
+
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=BASE_SEED)
+    fold_best_seeds, all_oof_preds, all_oof_probs, all_oof_true = [], [], [], []
+
+    print("\n--- 5-Fold Cross-Validation ---")
+    for fold, (tr_idx, va_idx) in enumerate(skf.split(X_train_feats, y_train), 1):
+        print(f"\nFold {fold}")
+        X_tr, X_va = X_train_feats[tr_idx], X_train_feats[va_idx]
+        y_tr, y_va = y_train[tr_idx], y_train[va_idx]
+
+        pca = PCA(n_components=PCA_COMPONENTS, random_state=BASE_SEED)
+        X_tr_pca, X_va_pca = pca.fit_transform(X_tr), pca.transform(X_va)
+
+        epoch_aucs, epoch_probs, epoch_preds, epoch_seeds = [], [], [], []
+        for epoch in range(1, EPOCHS+1):
+            seed = BASE_SEED + epoch
+            models_dict = make_base_models(seed)
+            fitted, probs_list = fit_and_predict_prob(models_dict, X_tr_pca, y_tr, X_va_pca)
+            geo_probs = geometric_mean_probs(probs_list)
+            preds = np.argmax(geo_probs, axis=1)
+
+            aucs = compute_auc(y_va, geo_probs, class_names,
+                               title=f"Fold {fold} ROC (Epoch {epoch})" if PRINT_CURVES else None,
+                               do_plot=PRINT_CURVES)
+            print(f"  Epoch {epoch} | Acc={accuracy_score(y_va,preds):.4f} | F1w={f1_score(y_va,preds,average='weighted'):.4f} | AUC(macro)={aucs['macro']:.4f}")
+            epoch_aucs.append(aucs["macro"]); epoch_probs.append(geo_probs)
+            epoch_preds.append(preds); epoch_seeds.append(seed)
+
+        best_idx = int(np.argmax(epoch_aucs))
+        best_preds, best_probs, best_seed = epoch_preds[best_idx], epoch_probs[best_idx], epoch_seeds[best_idx]
+        fold_best_seeds.append(best_seed)
+
+        plot_confmat_and_classreport(y_va, best_preds, class_names, title=f"Fold {fold} Dashboard (best epoch)")
+        all_oof_preds.extend(best_preds); all_oof_probs.append(best_probs); all_oof_true.extend(y_va)
+
+    all_oof_probs = np.vstack(all_oof_probs)
+    plot_confmat_and_classreport(all_oof_true, all_oof_preds, class_names, title="OOF Dashboard")
+    oof_aucs = compute_auc(np.array(all_oof_true), all_oof_probs, class_names, title="OOF ROC", do_plot=True)
+    print(f"OOF AUC(micro): {oof_aucs['micro']:.4f} | OOF AUC(macro): {oof_aucs['macro']:.4f}")
+    print(f"Best seeds per fold: {fold_best_seeds}")
+
+    pca_final = PCA(n_components=PCA_COMPONENTS, random_state=BASE_SEED)
+    X_train_pca_full = pca_final.fit_transform(X_train_feats)
+    chosen_seed = int(np.unique(fold_best_seeds)[np.argmax(np.unique(fold_best_seeds, return_counts=True)[1])]) if fold_best_seeds else BASE_SEED
+    print(f"\nUsing final seed: {chosen_seed}")
+
+    final_models = make_base_models(chosen_seed)
+    fitted_final, _ = fit_and_predict_prob(final_models, X_train_pca_full, y_train, X_train_pca_full)
+
+    # Export ONNX
+    pca_onnx = convert_sklearn(pca_final, initial_types=[('float_input', FloatTensorType([None, X_train_feats.shape[1]]))])
+    with open("pca_transform.onnx","wb") as f: f.write(pca_onnx.SerializeToString())
+    for name, model in fitted_final.items():
+        model_onnx = convert_sklearn(model, initial_types=[('float_input', FloatTensorType([None, PCA_COMPONENTS]))])
+        with open(f"{name}_classifier.onnx","wb") as f: f.write(model_onnx.SerializeToString())
+
+    joblib.dump(pca_final,"pca_reducer.joblib")
+    for name, model in fitted_final.items():
+        joblib.dump(model, f"{name}_classifier.joblib")
+
+    if X_test_feats is not None:
+        X_test_pca = pca_final.transform(X_test_feats)
+        test_probs_list = [m.predict_proba(X_test_pca) for m in fitted_final.values()]
+        test_geo_probs = geometric_mean_probs(test_probs_list)
+        test_preds = np.argmax(test_geo_probs, axis=1)
+        plot_confmat_and_classreport(y_test, test_preds, class_names, title="Test Dashboard")
+        test_aucs = compute_auc(y_test, test_geo_probs, class_names, title="Test ROC", do_plot=True)
+        print(f"Test AUC(micro): {test_aucs['micro']:.4f} | Test AUC(macro): {test_aucs['macro']:.4f}")
+
+    print(f"\nTotal time: {time.time()-start_time:.2f} sec")
+
+# --------------------- Run ---------------------
+if __name__ == "__main__":
+    clean_data_folder(train_folder); clean_data_folder(test_folder)
+    run_pipeline(train_folder, test_folder)
